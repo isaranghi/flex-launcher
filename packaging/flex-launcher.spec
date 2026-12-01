@@ -29,7 +29,8 @@ designed to be used with a remote control or game controller.
 %autosetup
 
 %build
-%cmake -DCMAKE_BUILD_TYPE=Release
+# Fedora's %%cmake turns BUILD_SHARED_LIBS on; upstream builds its internal "platform" library statically into the program.
+%cmake -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF
 %cmake_build
 
 %install
