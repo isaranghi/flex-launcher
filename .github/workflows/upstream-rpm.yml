@@ -1,0 +1,172 @@
+# Builds an x86_64 RPM of each new upstream Flex Launcher release on Fedora 45, tests it,
+# and publishes it as a release in this fork. A homelab job copies new RPMs into Gitea.
+name: Build RPM for new upstream release
+
+on:
+  # Check upstream once a day at 06:17 UTC.
+  schedule:
+    - cron: '17 6 * * *'
+  # Allow manual runs from the Actions tab.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Upstream tag to build (e.g. v2.2). Empty = latest upstream release.'
+        required: false
+        default: ''
+      force:
+        description: 'Rebuild even if this fork already has a release for the tag'
+        type: boolean
+        default: false
+
+# By default jobs may only read this repository; only the publish job gets write access.
+permissions:
+  contents: read
+
+# Run one copy at a time, so a scheduled run and a manual run never publish together.
+concurrency:
+  group: upstream-rpm
+  cancel-in-progress: false
+
+env:
+  # The upstream project this fork packages.
+  UPSTREAM: complexlogic/flex-launcher
+
+jobs:
+  # Decide whether there is anything to build.
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      # Find upstream's latest release tag and skip if this fork already has a release for it.
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          tag="${INPUT_TAG:-$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)}"
+          echo "Upstream tag: $tag"
+          if [ "$FORCE" != "true" ] && gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag already exists in $GITHUB_REPOSITORY - nothing to do."
+          else
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Compile and package on a clean Fedora 45: this is a native app linked against Fedora's own libraries.
+  build:
+    needs: check
+    if: needs.check.outputs.tag != ''
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:45
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      # Download this fork, which holds the RPM recipe (packaging/flex-launcher.spec); don't store a token.
+      - name: Checkout fork (RPM recipe)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Install Fedora's standard packaging tools.
+      - name: Install packaging tools
+        run: dnf -y install rpm-build rpmdevtools
+
+      # Install the compiler and libraries the recipe lists as build requirements.
+      - name: Install build requirements
+        run: dnf -y builddep packaging/flex-launcher.spec
+
+      # Download upstream's source archive for this tag (the URL comes from the recipe).
+      - name: Download upstream source
+        run: spectool -g -R --define "upstream_version ${TAG#v}" packaging/flex-launcher.spec
+
+      # Compile and package; the run number becomes the RPM release, so each rebuild is newer than the last.
+      - name: Build RPM
+        run: |
+          rpmbuild -bb \
+            --define "upstream_version ${TAG#v}" \
+            --define "build_number $GITHUB_RUN_NUMBER" \
+            packaging/flex-launcher.spec
+
+      # Collect the RPM (rpmbuild already names it name-version-release.arch.rpm).
+      - name: Collect RPM
+        run: |
+          mkdir -p dist
+          cp -v "$(rpm --eval '%{_rpmdir}')"/x86_64/flex-launcher-*.rpm dist/
+
+      # Hand the RPM to the test and publish jobs.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rpm
+          path: dist/*.rpm
+          if-no-files-found: error
+
+  # Install the RPM on a clean Fedora 45, the way a real machine would.
+  test:
+    needs: build
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:45
+    steps:
+      # Get the RPM built by the build job.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rpm
+          path: rpm
+
+      # Install it with dnf; this fails if a dependency can't be satisfied on Fedora 45.
+      - name: Install RPM
+        run: dnf -y install ./rpm/*.rpm
+
+      # Make sure the app's license file is in the package, since we redistribute it.
+      - name: Check license file is included
+        run: rpm -qp --licensefiles rpm/*.rpm | grep .
+
+      # List any shared libraries the installed program needs but the RPM's dependencies didn't bring in (warning only).
+      - name: Check for missing libraries
+        run: |
+          name=$(rpm -qp --qf '%{NAME}' rpm/*.rpm)
+          missing=$(rpm -ql "$name" | xargs -d '\n' ldd 2>/dev/null | grep 'not found' | sort -u || true)
+          if [ -n "$missing" ]; then
+            echo "::warning::Libraries missing on a minimal Fedora 45 after installing $name:"
+            echo "$missing"
+          else
+            echo "All libraries found."
+          fi
+
+  # Publish the tested RPM. Runs no third-party code, so it's the only job with write access.
+  publish:
+    needs: [check, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      # Get the tested RPM.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rpm
+          path: rpm
+
+      # Create this fork's release for the tag (notes link the exact upstream source and build script), or on a
+      # forced rebuild add the new RPM first, then remove older RPMs, so the release is never left without an RPM.
+      - name: Publish release in this fork
+        run: |
+          notes=$(printf 'Built from upstream source: %s\nBuild script: %s\n' \
+            "https://github.com/$UPSTREAM/tree/$TAG" \
+            "https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/.github/workflows/upstream-rpm.yml")
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" rpm/*.rpm -R "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes "$notes"
+            new_names=$(cd rpm && ls *.rpm)
+            for old in $(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name | select(endswith(".rpm"))'); do
+              if ! printf '%s\n' $new_names | grep -qxF "$old"; then
+                gh release delete-asset "$TAG" "$old" -R "$GITHUB_REPOSITORY" --yes
+              fi
+            done
+          else
+            gh release create "$TAG" rpm/*.rpm -R "$GITHUB_REPOSITORY" \
+              --title "Flex Launcher $TAG (RPM)" \
+              --notes "$notes"
+          fi
